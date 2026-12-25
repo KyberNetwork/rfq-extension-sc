@@ -23,9 +23,10 @@ contract DeployDynamicSignalScript is BaseScript {
     }
 
     address admin = _readAddressByChainId('admin', vm.getChainId());
+    address executor = _readAddressByChainId('executor', vm.getChainId());
     string memory contractSalt = string.concat('DynamicSignalAmountGetter_', salt);
     bytes memory creationCode =
-      abi.encodePacked(type(DynamicSignalAmountGetter).creationCode, abi.encode(admin));
+      abi.encodePacked(type(DynamicSignalAmountGetter).creationCode, abi.encode(admin, executor));
 
     address dynamicSignalAmountGetter =
       _create3Deploy(keccak256(abi.encodePacked(contractSalt)), creationCode);

@@ -2,6 +2,7 @@
 pragma solidity 0.8.30;
 
 import {BaseTest} from './Base.t.sol';
+import {ICommon} from 'ks-common-sc/src/interfaces/ICommon.sol';
 import {IOrderMixin} from 'limit-order-protocol/contracts/interfaces/IOrderMixin.sol';
 import {TakerTraits} from 'limit-order-protocol/contracts/libraries/TakerTraitsLib.sol';
 import {DecayCurveAmountGetter} from 'src/1inch/DecayCurveAmountGetter.sol';
@@ -29,7 +30,7 @@ contract DynamicSignalAmountGetterTest is BaseTest {
 
   function setUp() public override {
     super.setUp();
-    _getter = new DynamicSignalAmountGetter(makeAddr('admin'));
+    _getter = new DynamicSignalAmountGetter(makeAddr('admin'), makeAddr('executor'));
     _amountGetter = _getter;
     vm.warp(_NOW);
   }
@@ -189,8 +190,15 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     assertEq(_fill(signed, 60 ether), 54 ether);
   }
 
+  function test_Constructor_SetsExecutor() public {
+    assertEq(_getter.EXECUTOR(), makeAddr('executor'));
+
+    vm.expectRevert(ICommon.InvalidAddress.selector);
+    new DynamicSignalAmountGetter(makeAddr('admin'), address(0));
+  }
+
   function test_UpdateSignals_ReplacesMask() public {
-    vm.prank(0x8F10B468b06c6FD214B65F87778827F7D113f996);
+    vm.prank(makeAddr('executor'));
     _getter.updateSignals(5);
     assertEq(_getter.signals(), 5);
 

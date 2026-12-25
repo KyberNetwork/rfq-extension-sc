@@ -16,8 +16,8 @@ contract DynamicSignalAmountGetter is DecayCurveAmountGetter {
 
   error OnlyExecutor();
 
-  /// @notice Proxy of the aggregation executor, the only account that can update the signals
-  address public constant EXECUTOR = 0x8F10B468b06c6FD214B65F87778827F7D113f996;
+  /// @notice The only account that can update the signals
+  address public immutable EXECUTOR;
 
   /**
    * @notice Bit mask of the active signals. A set bit `i` lowers the making amount of each order
@@ -27,7 +27,12 @@ contract DynamicSignalAmountGetter is DecayCurveAmountGetter {
    */
   uint256 public transient signals;
 
-  constructor(address initialAdmin) DecayCurveAmountGetter(initialAdmin) {}
+  constructor(address initialAdmin, address executor)
+    DecayCurveAmountGetter(initialAdmin)
+    checkAddress(executor)
+  {
+    EXECUTOR = executor;
+  }
 
   /**
    * @notice Replaces the bit mask of the active signals for the rest of the transaction
