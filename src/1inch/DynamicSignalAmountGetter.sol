@@ -47,8 +47,10 @@ contract DynamicSignalAmountGetter is DecayCurveAmountGetter {
    * @dev Returns the making amount for the requested taking amount, minus the time decay and the
    * adjustments of the active signals. `maxTotalReduction` caps the two reductions together.
    * @dev `extraData` is `abi.encode(uint256 startTime, uint256 exponent,
-   * uint256 amplificationFactor, uint256 maxTotalReduction, uint256[] adjustments)`.
-   * `adjustments` and `maxTotalReduction` are WAD fractions (1e18 = 100%).
+   * uint256 amplificationFactor, uint256 maxTotalReduction, bool decayRequiresSignal,
+   * uint256[] adjustments)`. `adjustments` and `maxTotalReduction` are WAD fractions (1e18 = 100%).
+   * @dev If `decayRequiresSignal` is true, the time decay applies only when a signal with an entry
+   * in `adjustments` is active. An entry of zero is sufficient.
    */
   function _getMakingAmount(
     IOrderMixin.Order calldata order,
@@ -72,14 +74,20 @@ contract DynamicSignalAmountGetter is DecayCurveAmountGetter {
     uint256 makingAmount = AmountCalculatorLib.getMakingAmount(
       order.makingAmount, order.takingAmount, requestedTakingAmount
     );
-    uint256 totalAdjustment =
-      _getTotalAdjustment(extraData.decodeUint256Array(4), maxTotalReduction);
+    uint256[] calldata adjustments = extraData.decodeUint256Array(5);
+    uint256 activeSignals = signals;
+    // Bits at or above the array length have no effect
+    if (adjustments.length < 256) activeSignals &= (1 << adjustments.length) - 1;
 
     // Both reductions are fractions of the making amount before the decay. The adjustment does not
     // depend on the start time.
-    uint256 reductionAmount = _getDecayReduction(
-      order, makingAmount, startTime, exponent, amplificationFactor
-    ) + (makingAmount * totalAdjustment) / WAD;
+    uint256 reductionAmount =
+      (makingAmount * _getTotalAdjustment(adjustments, activeSignals, maxTotalReduction)) / WAD;
+    if (activeSignals != 0 || !extraData.decodeBool(4)) {
+      reductionAmount += _getDecayReduction(
+        order, makingAmount, startTime, exponent, amplificationFactor
+      );
+    }
     makingAmount -= FixedPointMathLib.min(reductionAmount, (makingAmount * maxTotalReduction) / WAD);
 
     require(makingAmount <= remainingMakingAmount, TooMuchMakingAmount());
@@ -87,14 +95,13 @@ contract DynamicSignalAmountGetter is DecayCurveAmountGetter {
   }
 
   /// @dev Returns the sum of the adjustments of the active signals, capped at `maxTotalAdjustment`.
-  /// Bits at or above the array length have no effect.
-  function _getTotalAdjustment(uint256[] calldata adjustments, uint256 maxTotalAdjustment)
-    internal
-    view
-    returns (uint256 totalAdjustment)
-  {
-    uint256 activeSignals = signals;
-    for (uint256 i = 0; activeSignals != 0 && i < adjustments.length; i++) {
+  /// Each bit of `activeSignals` must have an entry in `adjustments`.
+  function _getTotalAdjustment(
+    uint256[] calldata adjustments,
+    uint256 activeSignals,
+    uint256 maxTotalAdjustment
+  ) internal pure returns (uint256 totalAdjustment) {
+    for (uint256 i = 0; activeSignals != 0; i++) {
       if (activeSignals & 1 != 0) {
         uint256 adjustment = adjustments[i];
         // `totalAdjustment` stays below the maximum, thus the subtraction and the sum cannot overflow

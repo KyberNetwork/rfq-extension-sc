@@ -27,6 +27,7 @@ contract DynamicSignalAmountGetterTest is BaseTest {
   }
 
   DynamicSignalAmountGetter internal _getter;
+  bool internal _decayRequiresSignal;
 
   function setUp() public override {
     super.setUp();
@@ -92,12 +93,41 @@ contract DynamicSignalAmountGetterTest is BaseTest {
 
     // Exponent 0, after the start time
     SignedOrder memory signed =
-      _createOrder(abi.encode(_START_TIME, 0, _AMPLIFICATION, _LIMIT, adjustments), _AMOUNT);
+      _createOrder(abi.encode(_START_TIME, 0, _AMPLIFICATION, _LIMIT, false, adjustments), _AMOUNT);
     assertEq(_fill(signed, _AMOUNT), 97 ether);
 
     vm.warp(_START_TIME - 10);
     signed = _createOrder(_extraData(_LIMIT, _adjustments(0.01e18, 0.02e18)), _AMOUNT);
     assertEq(_fill(signed, _AMOUNT), 97 ether);
+  }
+
+  function test_DecayRequiresSignal() public {
+    _decayRequiresSignal = true;
+    uint256[] memory adjustments = _adjustments(0.01e18, 0.02e18);
+
+    _assertFill(_LIMIT, adjustments, 0, 100 ether);
+    _assertFill(_LIMIT, adjustments, 1, 94.2 ether);
+    _assertFill(_LIMIT, adjustments, 3, 92.2 ether);
+    _assertFill(0.06e18, adjustments, 3, 94 ether);
+    // An entry of zero applies only the decay
+    _assertFill(_LIMIT, _adjustments(0, 0.02e18), 1, 95.2 ether);
+  }
+
+  function test_DecayRequiresSignal_IgnoresBitsBeyondLength() public {
+    _decayRequiresSignal = true;
+
+    _assertFill(_LIMIT, _adjustments(0.01e18, 0.02e18), 1 << 2, 100 ether);
+    _assertFill(_LIMIT, new uint256[](0), type(uint256).max, 100 ether);
+    _assertFill(_LIMIT, new uint256[](255), 1 << 255, 100 ether);
+    _assertFill(_LIMIT, new uint256[](256), 1 << 255, 95.2 ether);
+    _assertFill(_LIMIT, new uint256[](257), 1 << 255, 95.2 ether);
+  }
+
+  function test_DecayRequiresSignal_BeforeStartTime() public {
+    _decayRequiresSignal = true;
+    vm.warp(_START_TIME);
+
+    _assertFill(_LIMIT, _adjustments(0.01e18, 0.02e18), 3, 97 ether);
   }
 
   function test_MaxReduction_BeforeExpiration() public {
@@ -138,8 +168,9 @@ contract DynamicSignalAmountGetterTest is BaseTest {
   }
 
   function testRevert_AmplificationFactorTooHigh() public {
-    SignedOrder memory signed =
-      _createOrder(abi.encode(_START_TIME, _EXPONENT, 1e18 + 1, _LIMIT, new uint256[](0)), _AMOUNT);
+    SignedOrder memory signed = _createOrder(
+      abi.encode(_START_TIME, _EXPONENT, 1e18 + 1, _LIMIT, false, new uint256[](0)), _AMOUNT
+    );
     vm.expectRevert(DecayCurveAmountGetter.AmplificationFactorTooHigh.selector);
     _fill(signed, _AMOUNT);
   }
@@ -221,26 +252,31 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     uint256 mask,
     uint256[20] memory seeds,
     uint256 length,
-    uint256 limit
+    uint256 limit,
+    bool decayRequiresSignal
   ) public {
+    _decayRequiresSignal = decayRequiresSignal;
     length = bound(length, 0, seeds.length);
     limit = bound(limit, 0, 1e18);
     _updateSignals(mask);
 
     uint256[] memory adjustments = new uint256[](length);
     uint256 expectedTotal;
+    bool hasActiveSignal;
     for (uint256 i = 0; i < length; i++) {
       // One entry in eight keeps its full range
       adjustments[i] = seeds[i] % 8 == 0 ? seeds[i] : seeds[i] % 0.1e18;
       if (mask & (1 << i) != 0) {
+        hasActiveSignal = true;
         expectedTotal = adjustments[i] > type(uint256).max - expectedTotal
           ? type(uint256).max
           : expectedTotal + adjustments[i];
       }
     }
     // The decay at this time is 0.3 * 0.4^2 = 4.8%
+    uint256 decay = hasActiveSignal || !decayRequiresSignal ? 0.048e18 : 0;
     expectedTotal =
-      expectedTotal > type(uint256).max - 0.048e18 ? type(uint256).max : expectedTotal + 0.048e18;
+      expectedTotal > type(uint256).max - decay ? type(uint256).max : expectedTotal + decay;
     if (expectedTotal > limit) {
       expectedTotal = limit;
     }
@@ -276,7 +312,7 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     assertEq(
       _quote(
         _getter,
-        abi.encode(startTime, exponent, amplificationFactor, limit, adjustments),
+        abi.encode(startTime, exponent, amplificationFactor, limit, false, adjustments),
         makingAmount,
         takingAmount
       ),
@@ -303,10 +339,12 @@ contract DynamicSignalAmountGetterTest is BaseTest {
   /// @dev Encodes `extraData` with the time decay of the worked example.
   function _extraData(uint256 limit, uint256[] memory adjustments)
     internal
-    pure
+    view
     returns (bytes memory)
   {
-    return abi.encode(_START_TIME, _EXPONENT, _AMPLIFICATION, limit, adjustments);
+    return abi.encode(
+      _START_TIME, _EXPONENT, _AMPLIFICATION, limit, _decayRequiresSignal, adjustments
+    );
   }
 
   /// @dev Updates the signals as the executor.
