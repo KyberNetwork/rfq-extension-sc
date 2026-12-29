@@ -15,9 +15,20 @@ contract DynamicSignalAmountGetterTest is BaseTest {
   uint256 internal constant _START_TIME = 20;
   uint256 internal constant _EXPIRATION = 120;
   uint256 internal constant _NOW = 60;
-  uint256 internal constant _EXPONENT = 2e18;
-  uint256 internal constant _AMPLIFICATION = 0.3e18;
+  uint256 internal constant _TIME_DECAY_EXPONENT = 2e18;
+  uint256 internal constant _TIME_DECAY_AMPLIFICATION = 0.3e18;
   uint256 internal constant _LIMIT = 0.1e18;
+
+  /// @dev The value 1 for the first and for the second signal
+  uint256 internal constant _FIRST = 1;
+  uint256 internal constant _SECOND = 1 << 3;
+
+  struct PriorityFeeCurve {
+    uint256 minFee;
+    uint256 maxFee;
+    uint256 exponent;
+    uint256 amplificationFactor;
+  }
 
   struct SignedOrder {
     IOrderMixin.Order order;
@@ -27,7 +38,9 @@ contract DynamicSignalAmountGetterTest is BaseTest {
   }
 
   DynamicSignalAmountGetter internal _getter;
-  bool internal _decayRequiresSignal;
+  bool internal _timeDecayRequiresSignal;
+  bool internal _priorityFeeRequiresSignal;
+  PriorityFeeCurve internal _priorityFeeCurve;
 
   function setUp() public override {
     super.setUp();
@@ -37,63 +50,225 @@ contract DynamicSignalAmountGetterTest is BaseTest {
   }
 
   function test_WorkedExample() public {
-    uint256[] memory adjustments = _adjustments(0.01e18, 0.02e18);
+    uint256[][] memory adjustments = _adjustments(0.01e18, 0.02e18);
 
     _assertFill(_LIMIT, adjustments, 0, 95.2 ether);
-    _assertFill(_LIMIT, adjustments, 1, 94.2 ether);
-    _assertFill(_LIMIT, adjustments, 2, 93.2 ether);
-    _assertFill(_LIMIT, adjustments, 3, 92.2 ether);
+    _assertFill(_LIMIT, adjustments, _FIRST, 94.2 ether);
+    _assertFill(_LIMIT, adjustments, _SECOND, 93.2 ether);
+    _assertFill(_LIMIT, adjustments, _FIRST | _SECOND, 92.2 ether);
   }
 
   function test_TotalReduction_IsCapped() public {
-    uint256[] memory adjustments = _adjustments(0.01e18, 0.02e18);
+    uint256[][] memory adjustments = _adjustments(0.01e18, 0.02e18);
 
-    // The decay of 4.8% and the adjustment of 3% are together 7.8%
-    _assertFill(0.078e18, adjustments, 3, 92.2 ether);
-    _assertFill(0.06e18, adjustments, 3, 94 ether);
-    // The limit is less than the decay
-    _assertFill(0.03e18, adjustments, 3, 97 ether);
+    // The time decay of 4.8% and the adjustment of 3% are together 7.8%
+    _assertFill(0.078e18, adjustments, _FIRST | _SECOND, 92.2 ether);
+    _assertFill(0.06e18, adjustments, _FIRST | _SECOND, 94 ether);
+    // The limit is less than the time decay
+    _assertFill(0.03e18, adjustments, _FIRST | _SECOND, 97 ether);
     _assertFill(0.03e18, adjustments, 0, 97 ether);
-    _assertFill(0, adjustments, 3, 100 ether);
+    _assertFill(0, adjustments, _FIRST | _SECOND, 100 ether);
   }
 
   function test_TotalReduction_IsCappedAtExpiration() public {
     vm.warp(_EXPIRATION);
-    // The decay is 30%
+    // The time decay is 30%
     _assertFill(_LIMIT, _adjustments(0.01e18, 0.02e18), 0, 90 ether);
-    _assertFill(_LIMIT, _adjustments(0.01e18, 0.02e18), 3, 90 ether);
-    _assertFill(0.32e18, _adjustments(0.01e18, 0.02e18), 3, 68 ether);
+    _assertFill(_LIMIT, _adjustments(0.01e18, 0.02e18), _FIRST | _SECOND, 90 ether);
+    _assertFill(0.32e18, _adjustments(0.01e18, 0.02e18), _FIRST | _SECOND, 68 ether);
   }
 
   function test_TotalReduction_HugeEntry() public {
-    _assertFill(_LIMIT, _adjustments(type(uint256).max, 0.02e18), 1, 90 ether);
-    _assertFill(_LIMIT, _adjustments(0.01e18, type(uint256).max), 3, 90 ether);
-    _assertFill(_LIMIT, _adjustments(0.01e18, type(uint256).max), 1, 94.2 ether);
+    _assertFill(_LIMIT, _adjustments(type(uint256).max, 0.02e18), _FIRST, 90 ether);
+    _assertFill(_LIMIT, _adjustments(0.01e18, type(uint256).max), _FIRST | _SECOND, 90 ether);
+    _assertFill(_LIMIT, _adjustments(0.01e18, type(uint256).max), _FIRST, 94.2 ether);
   }
 
-  function test_BitsBeyondLength_AreIgnored() public {
-    uint256[] memory adjustments = _adjustments(0.01e18, 0.02e18);
+  function test_SignalValue_SelectsEntry() public {
+    uint256[][] memory adjustments = new uint256[][](2);
+    adjustments[0] = new uint256[](8);
+    adjustments[1] = new uint256[](8);
+    for (uint256 value = 0; value < 8; value++) {
+      adjustments[0][value] = value * 0.001e18;
+      adjustments[1][value] = value * 0.01e18;
+    }
 
-    _assertFill(_LIMIT, adjustments, 1 << 2, 95.2 ether);
-    _assertFill(_LIMIT, adjustments, type(uint256).max, 92.2 ether);
-    _assertFill(_LIMIT, new uint256[](0), type(uint256).max, 95.2 ether);
+    for (uint256 value = 0; value < 8; value++) {
+      _assertFill(1e18, adjustments, value, 95.2 ether - value * 0.1 ether);
+      _assertFill(1e18, adjustments, value << 3, 95.2 ether - value * 1 ether);
+      _assertFill(1e18, adjustments, value | (7 - value) << 3, 88.2 ether + value * 0.9 ether);
+    }
   }
 
-  function test_EntriesBeyondMask_AreNeverApplied() public {
-    uint256[] memory adjustments = new uint256[](257);
-    adjustments[255] = 0.01e18;
-    adjustments[256] = 0.05e18;
+  function test_SignalValueZero_AppliesItsEntry() public {
+    uint256[][] memory adjustments = new uint256[][](1);
+    adjustments[0] = new uint256[](2);
+    adjustments[0][0] = 0.05e18;
+
+    // A fill without an update of the signals selects the entries of the value 0
+    SignedOrder memory signed = _createOrder(_extraData(_LIMIT, adjustments), _AMOUNT);
+    assertEq(_fill(signed, _AMOUNT), 90.2 ether);
+
+    // The other limit makes a different order
+    _assertFill(0.2e18, adjustments, 1, 95.2 ether);
+  }
+
+  function test_SignalsWithoutEntry_AreIgnored() public {
+    uint256[][] memory adjustments = _adjustments(0.01e18, 0.02e18);
+
+    // The third signal has no entry, and the first signal has no entry for the value 2
+    _assertFill(_LIMIT, adjustments, 1 << 6, 95.2 ether);
+    _assertFill(_LIMIT, adjustments, 2 | _SECOND, 93.2 ether);
+    _assertFill(_LIMIT, adjustments, type(uint256).max, 95.2 ether);
+    _assertFill(_LIMIT, new uint256[][](0), type(uint256).max, 95.2 ether);
+    _assertFill(_LIMIT, new uint256[][](3), type(uint256).max, 95.2 ether);
+  }
+
+  function test_EntriesBeyondMaxSignals_AreNeverApplied() public {
+    uint256[][] memory adjustments = new uint256[][](87);
+    adjustments[84] = new uint256[](8);
+    adjustments[84][7] = 0.01e18;
+    adjustments[85] = new uint256[](8);
+    adjustments[86] = new uint256[](8);
+    for (uint256 value = 0; value < 8; value++) {
+      adjustments[85][value] = 0.05e18;
+      adjustments[86][value] = 0.05e18;
+    }
 
     _assertFill(_LIMIT, adjustments, type(uint256).max, 94.2 ether);
+    _assertFill(_LIMIT, adjustments, 1 << 255, 95.2 ether);
+    _assertFill(_LIMIT, adjustments, 7 << 252, 94.2 ether);
   }
 
-  function test_AppliedWithoutDecay() public {
-    uint256[] memory adjustments = _adjustments(0.01e18, 0.02e18);
-    _updateSignals(3);
+  function test_PriorityFee_WorkedExample() public {
+    uint256[][] memory adjustments = _adjustments(0.01e18, 0.02e18);
+    _priorityFeeCurve = PriorityFeeCurve(1 gwei, 5 gwei, 2e18, 0.2e18);
+    vm.fee(10 gwei);
+
+    // No reduction up to the minimum fee
+    _setPriorityFee(0);
+    _assertFill(1e18, adjustments, 0, 95.2 ether);
+    _setPriorityFee(1 gwei);
+    _assertFill(1e18, adjustments, 0, 95.2 ether);
+
+    // 100 * 0.2 * 0.5^2 = 5
+    _setPriorityFee(3 gwei);
+    _assertFill(1e18, adjustments, 0, 90.2 ether);
+    _assertFill(1e18, adjustments, _FIRST | _SECOND, 87.2 ether);
+    _assertFill(_LIMIT, adjustments, _FIRST | _SECOND, 90 ether);
+
+    // The maximum fee and more give the full reduction of 20
+    _setPriorityFee(5 gwei);
+    _assertFill(1e18, adjustments, 0, 75.2 ether);
+    _setPriorityFee(500 gwei);
+    _assertFill(1e18, adjustments, 0, 75.2 ether);
+  }
+
+  function test_PriorityFee_WithoutEffect() public {
+    uint256[][] memory adjustments = _adjustments(0.01e18, 0.02e18);
+    vm.fee(10 gwei);
+
+    // A gas price below the base fee
+    _priorityFeeCurve = PriorityFeeCurve(0, 5 gwei, 1e18, 0.2e18);
+    vm.txGasPrice(9 gwei);
+    _assertFill(1e18, adjustments, 0, 95.2 ether);
+
+    // An exponent of zero, then a maximum fee that is not more than the minimum fee
+    _setPriorityFee(5 gwei);
+    _priorityFeeCurve = PriorityFeeCurve(0, 5 gwei, 0, 0.2e18);
+    _assertFill(1e18, adjustments, 0, 95.2 ether);
+    _priorityFeeCurve = PriorityFeeCurve(2 gwei, 2 gwei, 1e18, 0.2e18);
+    _assertFill(1e18, adjustments, 0, 95.2 ether);
+    _priorityFeeCurve = PriorityFeeCurve(2 gwei, 1 gwei, 1e18, 0.2e18);
+    _assertFill(1e18, adjustments, 0, 95.2 ether);
+  }
+
+  function test_PriorityFee_DoesNotCountAsSignal() public {
+    _timeDecayRequiresSignal = true;
+    _priorityFeeCurve = PriorityFeeCurve(0, 4 gwei, 1e18, 0.2e18);
+    _setPriorityFee(1 gwei);
+
+    // The priority fee reduction of 5 applies, and the time decay of 4.8 does not
+    _assertFill(1e18, _adjustments(0.01e18, 0.02e18), 0, 95 ether);
+    _assertFill(1e18, _adjustments(0.01e18, 0.02e18), _FIRST, 89.2 ether);
+  }
+
+  function test_PriorityFeeRequiresSignal() public {
+    _priorityFeeRequiresSignal = true;
+    _priorityFeeCurve = PriorityFeeCurve(0, 4 gwei, 1e18, 0.2e18);
+    _setPriorityFee(1 gwei);
+    uint256[][] memory adjustments = _adjustments(0.01e18, 0);
+
+    // Without an active signal, the time decay of 4.8 applies and the priority fee reduction of 5
+    // does not
+    _assertFill(1e18, adjustments, 0, 95.2 ether);
+    _assertFill(1e18, adjustments, _SECOND, 95.2 ether);
+    _assertFill(1e18, adjustments, _FIRST, 89.2 ether);
+    _assertFill(0.07e18, adjustments, _FIRST, 93 ether);
+
+    // Without an active signal, no reduction applies
+    _timeDecayRequiresSignal = true;
+    _assertFill(1e18, adjustments, 0, 100 ether);
+    _assertFill(1e18, adjustments, _SECOND, 100 ether);
+    _assertFill(1e18, adjustments, _FIRST, 89.2 ether);
+  }
+
+  function testRevert_PriorityFee_InvalidCurve() public {
+    _setPriorityFee(1 gwei);
+
+    _priorityFeeCurve = PriorityFeeCurve(0, 5 gwei, 1e18, 1e18 + 1);
+    SignedOrder memory signed = _createOrder(_extraData(1e18, new uint256[][](0)), _AMOUNT);
+    vm.expectRevert(DecayCurveAmountGetter.AmplificationFactorTooHigh.selector);
+    _fill(signed, _AMOUNT);
+
+    _priorityFeeCurve = PriorityFeeCurve(0, 5 gwei, 4e18 + 1, 0.2e18);
+    signed = _createOrder(_extraData(1e18, new uint256[][](0)), _AMOUNT);
+    vm.expectRevert(DecayCurveAmountGetter.ExponentTooHigh.selector);
+    _fill(signed, _AMOUNT);
+  }
+
+  function testFuzz_PriorityFee(
+    uint256 minFee,
+    uint256 maxFee,
+    uint256 priorityFee,
+    uint256 amplificationFactor,
+    uint256 exponent
+  ) public {
+    minFee = bound(minFee, 0, 100 gwei);
+    maxFee = bound(maxFee, minFee + 1, 200 gwei);
+    priorityFee = bound(priorityFee, 0, 300 gwei);
+    amplificationFactor = bound(amplificationFactor, 0, 0.9e18);
+    exponent = bound(exponent, 1, 4);
+    _priorityFeeCurve = PriorityFeeCurve(minFee, maxFee, exponent * 1e18, amplificationFactor);
+    vm.fee(7 gwei);
+    _setPriorityFee(priorityFee);
+
+    uint256 expectedReduction;
+    if (priorityFee >= maxFee) {
+      expectedReduction = 100 * amplificationFactor;
+    } else if (priorityFee > minFee) {
+      expectedReduction = (100 * amplificationFactor * (priorityFee - minFee) ** exponent)
+        / (maxFee - minFee) ** exponent;
+    }
+
+    assertApproxEqAbs(
+      _quote(_getter, _extraData(1e18, new uint256[][](0)), _AMOUNT, _AMOUNT),
+      95.2 ether - expectedReduction,
+      1000
+    );
+  }
+
+  function test_AppliedWithoutTimeDecay() public {
+    uint256[][] memory adjustments = _adjustments(0.01e18, 0.02e18);
+    _updateSignals(_FIRST | _SECOND);
 
     // Exponent 0, after the start time
-    SignedOrder memory signed =
-      _createOrder(abi.encode(_START_TIME, 0, _AMPLIFICATION, _LIMIT, false, adjustments), _AMOUNT);
+    SignedOrder memory signed = _createOrder(
+      abi.encode(
+        _START_TIME, 0, _TIME_DECAY_AMPLIFICATION, false, 0, 0, 0, 0, false, adjustments, _LIMIT
+      ),
+      _AMOUNT
+    );
     assertEq(_fill(signed, _AMOUNT), 97 ether);
 
     vm.warp(_START_TIME - 10);
@@ -101,44 +276,43 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     assertEq(_fill(signed, _AMOUNT), 97 ether);
   }
 
-  function test_DecayRequiresSignal() public {
-    _decayRequiresSignal = true;
-    uint256[] memory adjustments = _adjustments(0.01e18, 0.02e18);
+  function test_TimeDecayRequiresSignal() public {
+    _timeDecayRequiresSignal = true;
+    uint256[][] memory adjustments = _adjustments(0.01e18, 0.02e18);
 
     _assertFill(_LIMIT, adjustments, 0, 100 ether);
-    _assertFill(_LIMIT, adjustments, 1, 94.2 ether);
-    _assertFill(_LIMIT, adjustments, 3, 92.2 ether);
-    _assertFill(0.06e18, adjustments, 3, 94 ether);
-    // An entry of zero applies only the decay
-    _assertFill(_LIMIT, _adjustments(0, 0.02e18), 1, 95.2 ether);
+    _assertFill(_LIMIT, adjustments, _FIRST, 94.2 ether);
+    _assertFill(_LIMIT, adjustments, _FIRST | _SECOND, 92.2 ether);
+    _assertFill(0.06e18, adjustments, _FIRST | _SECOND, 94 ether);
   }
 
-  function test_DecayRequiresSignal_IgnoresBitsBeyondLength() public {
-    _decayRequiresSignal = true;
+  function test_TimeDecayRequiresSignal_NeedsAdjustmentAboveZero() public {
+    _timeDecayRequiresSignal = true;
 
-    _assertFill(_LIMIT, _adjustments(0.01e18, 0.02e18), 1 << 2, 100 ether);
-    _assertFill(_LIMIT, new uint256[](0), type(uint256).max, 100 ether);
-    _assertFill(_LIMIT, new uint256[](255), 1 << 255, 100 ether);
-    _assertFill(_LIMIT, new uint256[](256), 1 << 255, 95.2 ether);
-    _assertFill(_LIMIT, new uint256[](257), 1 << 255, 95.2 ether);
+    _assertFill(_LIMIT, _adjustments(0, 0.02e18), _FIRST, 100 ether);
+    _assertFill(_LIMIT, _adjustments(0, 0.02e18), _FIRST | _SECOND, 93.2 ether);
+    _assertFill(_LIMIT, _adjustments(0.01e18, 0.02e18), 1 << 6, 100 ether);
+    _assertFill(_LIMIT, new uint256[][](0), type(uint256).max, 100 ether);
+    // The adjustment of 1 wei per ether is sufficient
+    _assertFill(_LIMIT, _adjustments(1, 0), _FIRST, 95.2 ether - 100);
   }
 
-  function test_DecayRequiresSignal_BeforeStartTime() public {
-    _decayRequiresSignal = true;
+  function test_TimeDecayRequiresSignal_BeforeStartTime() public {
+    _timeDecayRequiresSignal = true;
     vm.warp(_START_TIME);
 
-    _assertFill(_LIMIT, _adjustments(0.01e18, 0.02e18), 3, 97 ether);
+    _assertFill(_LIMIT, _adjustments(0.01e18, 0.02e18), _FIRST | _SECOND, 97 ether);
   }
 
   function test_MaxReduction_BeforeExpiration() public {
     vm.warp(_EXPIRATION - 1);
     // 100 - 100 * 0.3 * 0.99^2 - 100 * 0.7
-    _assertFill(1e18, _adjustments(0.7e18, 0), 1, 0.597 ether);
+    _assertFill(1e18, _adjustments(0.7e18, 0), _FIRST, 0.597 ether);
   }
 
   function test_MaxReduction_AtExpiration() public {
     vm.warp(_EXPIRATION);
-    _updateSignals(1);
+    _updateSignals(_FIRST);
     bytes memory extraData = _extraData(1e18, _adjustments(0.7e18, 0));
 
     // The two reductions round down, thus 1 wei stays
@@ -152,9 +326,9 @@ contract DynamicSignalAmountGetterTest is BaseTest {
   }
 
   function test_TotalReduction_IsCappedAtMakingAmount() public {
-    _updateSignals(3);
+    _updateSignals(_FIRST | _SECOND);
 
-    // The decay of 4.8% and the adjustment of 96% are together more than 100%
+    // The time decay of 4.8% and the adjustment of 96% are together more than 100%
     bytes memory extraData = _extraData(1e18, _adjustments(0.95e18, 0.01e18));
     assertEq(_quote(_getter, extraData, _AMOUNT, _AMOUNT), 0);
 
@@ -169,7 +343,20 @@ contract DynamicSignalAmountGetterTest is BaseTest {
 
   function testRevert_AmplificationFactorTooHigh() public {
     SignedOrder memory signed = _createOrder(
-      abi.encode(_START_TIME, _EXPONENT, 1e18 + 1, _LIMIT, false, new uint256[](0)), _AMOUNT
+      abi.encode(
+        _START_TIME,
+        _TIME_DECAY_EXPONENT,
+        1e18 + 1,
+        false,
+        0,
+        0,
+        0,
+        0,
+        false,
+        new uint256[][](0),
+        _LIMIT
+      ),
+      _AMOUNT
     );
     vm.expectRevert(DecayCurveAmountGetter.AmplificationFactorTooHigh.selector);
     _fill(signed, _AMOUNT);
@@ -181,24 +368,24 @@ contract DynamicSignalAmountGetterTest is BaseTest {
       _createOrder(_extraData(_LIMIT, _adjustments(0.01e18, 0.02e18)), _AMOUNT);
 
     assertEq(_fill(signed, 40 ether), 40 ether);
-    _updateSignals(1);
+    _updateSignals(_FIRST);
     assertEq(_fill(signed, 40 ether), 39.6 ether);
   }
 
   function test_Signals_StayAfterFill() public {
-    _updateSignals(3);
+    _updateSignals(_FIRST | _SECOND);
     SignedOrder memory signed =
       _createOrder(_extraData(_LIMIT, _adjustments(0.01e18, 0.02e18)), _AMOUNT);
 
     assertEq(_fill(signed, 50 ether), 46.1 ether);
-    assertEq(_getter.signals(), 3);
+    assertEq(_getter.signals(), _FIRST | _SECOND);
     assertEq(_fill(signed, 50 ether), 46.1 ether);
   }
 
   /// @dev With `isolate`, each call from the test is a separate transaction.
   /// forge-config: default.isolate = true
   function test_Signals_AreZeroInNextTransaction() public {
-    _updateSignals(3);
+    _updateSignals(_FIRST | _SECOND);
     assertEq(_getter.signals(), 0);
 
     SignedOrder memory signed =
@@ -208,7 +395,7 @@ contract DynamicSignalAmountGetterTest is BaseTest {
 
   function test_RemainingAmount_AppliesToFinalAmount() public {
     vm.warp(_START_TIME);
-    _updateSignals(1);
+    _updateSignals(_FIRST);
     SignedOrder memory signed = _createOrder(_extraData(_LIMIT, _adjustments(0.1e18, 0)), _AMOUNT);
 
     assertEq(_fill(signed, 50 ether), 45 ether);
@@ -228,7 +415,7 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     new DynamicSignalAmountGetter(makeAddr('admin'), address(0));
   }
 
-  function test_UpdateSignals_ReplacesMask() public {
+  function test_UpdateSignals_ReplacesAllValues() public {
     vm.prank(makeAddr('executor'));
     _getter.updateSignals(5);
     assertEq(_getter.signals(), 5);
@@ -249,37 +436,38 @@ contract DynamicSignalAmountGetterTest is BaseTest {
   }
 
   function testFuzz_TotalReduction(
-    uint256 mask,
-    uint256[20] memory seeds,
+    uint256 signals,
+    uint256 seed,
     uint256 length,
     uint256 limit,
-    bool decayRequiresSignal
+    bool timeDecayRequiresSignal,
+    bool priorityFeeRequiresSignal
   ) public {
-    _decayRequiresSignal = decayRequiresSignal;
-    length = bound(length, 0, seeds.length);
+    _timeDecayRequiresSignal = timeDecayRequiresSignal;
+    _priorityFeeRequiresSignal = priorityFeeRequiresSignal;
+    _priorityFeeCurve = PriorityFeeCurve(0, 4 gwei, 1e18, 0.2e18);
+    _setPriorityFee(1 gwei);
+    length = bound(length, 0, 90);
     limit = bound(limit, 0, 1e18);
-    _updateSignals(mask);
+    _updateSignals(signals);
 
-    uint256[] memory adjustments = new uint256[](length);
+    uint256[][] memory adjustments = new uint256[][](length);
     uint256 expectedTotal;
-    bool hasActiveSignal;
     for (uint256 i = 0; i < length; i++) {
-      // One entry in eight keeps its full range
-      adjustments[i] = seeds[i] % 8 == 0 ? seeds[i] : seeds[i] % 0.1e18;
-      if (mask & (1 << i) != 0) {
-        hasActiveSignal = true;
-        expectedTotal = adjustments[i] > type(uint256).max - expectedTotal
-          ? type(uint256).max
-          : expectedTotal + adjustments[i];
+      adjustments[i] = new uint256[](uint256(keccak256(abi.encode(seed, i))) % 10);
+      for (uint256 j = 0; j < adjustments[i].length; j++) {
+        // One entry in two is zero, and one entry in 256 is huge
+        uint256 entry = uint256(keccak256(abi.encode(seed, i, j)));
+        if (entry % 2 == 0) adjustments[i][j] = entry % 256 == 0 ? 1 << 250 : entry % 0.03e18;
       }
+      uint256 value = i < 85 ? (signals / 8 ** i) % 8 : type(uint256).max;
+      if (value < adjustments[i].length) expectedTotal += adjustments[i][value];
     }
-    // The decay at this time is 0.3 * 0.4^2 = 4.8%
-    uint256 decay = hasActiveSignal || !decayRequiresSignal ? 0.048e18 : 0;
-    expectedTotal =
-      expectedTotal > type(uint256).max - decay ? type(uint256).max : expectedTotal + decay;
-    if (expectedTotal > limit) {
-      expectedTotal = limit;
-    }
+    // The time decay is 0.3 * 0.4^2 = 4.8%, and the priority fee reduction is 0.2 * 0.25 = 5%
+    bool hasActiveSignal = expectedTotal != 0;
+    if (hasActiveSignal || !timeDecayRequiresSignal) expectedTotal += 0.048e18;
+    if (hasActiveSignal || !priorityFeeRequiresSignal) expectedTotal += 0.05e18;
+    if (expectedTotal > limit) expectedTotal = limit;
 
     assertEq(
       _quote(_getter, _extraData(limit, adjustments), _AMOUNT, _AMOUNT),
@@ -287,64 +475,96 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     );
   }
 
-  function testFuzz_NoSignals_EqualsDecayCurve(
+  function testFuzz_NoAdjustments_EqualsDecayCurve(
     uint256 makingAmount,
     uint256 takingAmount,
     uint256 startTime,
     uint256 timestamp,
-    uint256 exponent,
-    uint256 amplificationFactor,
+    uint256 timeDecayExponent,
+    uint256 timeDecayAmplificationFactor,
     uint256 limit,
-    uint256[] memory adjustments
+    uint256 signals
   ) public {
     makingAmount = bound(makingAmount, 1, 100_000 ether);
     takingAmount = bound(takingAmount, 1, 100_000 ether);
     startTime = bound(startTime, 0, _EXPIRATION - 1);
     timestamp = bound(timestamp, 0, _EXPIRATION);
-    exponent = bound(exponent, 0, 4e18);
-    amplificationFactor = bound(amplificationFactor, 0, 1e18);
-    // The limit does not cap the decay
-    limit = bound(limit, amplificationFactor, 1e18);
+    timeDecayExponent = bound(timeDecayExponent, 0, 4e18);
+    timeDecayAmplificationFactor = bound(timeDecayAmplificationFactor, 0, 1e18);
+    // The limit does not cap the time decay
+    limit = bound(limit, timeDecayAmplificationFactor, 1e18);
     vm.warp(timestamp);
+    _updateSignals(signals);
+    _setPriorityFee(1 gwei);
 
     DecayCurveAmountGetter decayGetter = new DecayCurveAmountGetter(makeAddr('admin'));
 
     assertEq(
       _quote(
         _getter,
-        abi.encode(startTime, exponent, amplificationFactor, limit, false, adjustments),
+        abi.encode(
+          startTime,
+          timeDecayExponent,
+          timeDecayAmplificationFactor,
+          false,
+          0,
+          1,
+          0,
+          1e18,
+          false,
+          _adjustments(0, 0),
+          limit
+        ),
         makingAmount,
         takingAmount
       ),
       _quote(
         decayGetter,
-        abi.encode(startTime, exponent, amplificationFactor),
+        abi.encode(startTime, timeDecayExponent, timeDecayAmplificationFactor),
         makingAmount,
         takingAmount
       )
     );
   }
 
-  /// @dev Returns an array of two adjustments.
+  /// @dev Returns the adjustments of two signals. The value 0 has no adjustment, and the value 1
+  /// has the given one.
   function _adjustments(uint256 first, uint256 second)
     internal
     pure
-    returns (uint256[] memory adjustments)
+    returns (uint256[][] memory adjustments)
   {
-    adjustments = new uint256[](2);
-    adjustments[0] = first;
-    adjustments[1] = second;
+    adjustments = new uint256[][](2);
+    adjustments[0] = new uint256[](2);
+    adjustments[0][1] = first;
+    adjustments[1] = new uint256[](2);
+    adjustments[1][1] = second;
   }
 
   /// @dev Encodes `extraData` with the time decay of the worked example.
-  function _extraData(uint256 limit, uint256[] memory adjustments)
+  function _extraData(uint256 limit, uint256[][] memory adjustments)
     internal
     view
     returns (bytes memory)
   {
     return abi.encode(
-      _START_TIME, _EXPONENT, _AMPLIFICATION, limit, _decayRequiresSignal, adjustments
+      _START_TIME,
+      _TIME_DECAY_EXPONENT,
+      _TIME_DECAY_AMPLIFICATION,
+      _timeDecayRequiresSignal,
+      _priorityFeeCurve.minFee,
+      _priorityFeeCurve.maxFee,
+      _priorityFeeCurve.exponent,
+      _priorityFeeCurve.amplificationFactor,
+      _priorityFeeRequiresSignal,
+      adjustments,
+      limit
     );
+  }
+
+  /// @dev Sets the gas price to the base fee plus `priorityFee`.
+  function _setPriorityFee(uint256 priorityFee) internal {
+    vm.txGasPrice(block.basefee + priorityFee);
   }
 
   /// @dev Updates the signals as the executor.
@@ -379,7 +599,7 @@ contract DynamicSignalAmountGetterTest is BaseTest {
   /// @dev Fills a new order of `_AMOUNT` for `_AMOUNT` in full and checks the making amount.
   function _assertFill(
     uint256 limit,
-    uint256[] memory adjustments,
+    uint256[][] memory adjustments,
     uint256 signals,
     uint256 expectedMakingAmount
   ) internal {
