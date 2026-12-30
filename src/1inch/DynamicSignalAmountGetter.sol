@@ -21,9 +21,9 @@ contract DynamicSignalAmountGetter is DecayCurveAmountGetter {
   uint256 public constant SIGNAL_BITS = 3;
   /// @notice Number of signals in the packed signals
   uint256 public constant MAX_SIGNALS = 85;
-  /// @notice Bit of `triggerSignals` for the time, which is active from the start time
+  /// @notice Bit of `triggerSignals` for the time, which is active after the start time
   uint256 public constant TIME_SIGNAL = 1 << MAX_SIGNALS;
-  /// @notice Bit of `triggerSignals` for the priority fee, which is active from the minimum fee
+  /// @notice Bit of `triggerSignals` for the priority fee, which is active above the minimum fee
   uint256 public constant PFEE_SIGNAL = 1 << (MAX_SIGNALS + 1);
 
   /// @notice The only account that can update the signals and fill the orders that use this getter
@@ -107,8 +107,8 @@ contract DynamicSignalAmountGetter is DecayCurveAmountGetter {
     (uint256 startTime, uint256 minPFee, uint256 triggerSignals) =
       (extraData.decodeUint256(0), extraData.decodeUint256(3), extraData.decodeUint256(7));
     if (triggerSignals == 0) return true;
-    if ((triggerSignals & TIME_SIGNAL) != 0 && block.timestamp >= startTime) return true;
-    if ((triggerSignals & PFEE_SIGNAL) != 0 && _getPFee() >= minPFee) return true;
+    if ((triggerSignals & TIME_SIGNAL) != 0 && block.timestamp > startTime) return true;
+    if ((triggerSignals & PFEE_SIGNAL) != 0 && _getPFee() > minPFee) return true;
 
     // A signal is active when its value is not 0, with or without an entry in `adjustments`
     uint256 packedSignals = signals;

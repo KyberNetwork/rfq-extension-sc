@@ -284,13 +284,14 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     _triggerSignals = _getter.TIME_SIGNAL();
     uint256[][] memory adjustments = _adjustments(0.01e18, 0.02e18);
 
-    vm.warp(_START_TIME - 1);
+    // The time is not active at the start time
+    vm.warp(_START_TIME);
     _assertFill(_LIMIT, adjustments, _FIRST, 100 ether);
     _assertFill(_LIMIT, adjustments, type(uint256).max, 100 ether);
 
-    // The time is active at the start time, where the time decay is zero
-    vm.warp(_START_TIME);
-    _assertFill(_LIMIT, adjustments, _FIRST, 99 ether);
+    // 100 * 0.3 * 0.01^2 = 0.003
+    vm.warp(_START_TIME + 1);
+    _assertFill(_LIMIT, adjustments, _FIRST, 98.997 ether);
     vm.warp(_NOW);
     _assertFill(_LIMIT, adjustments, _FIRST, 94.2 ether);
   }
@@ -301,13 +302,14 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     uint256[][] memory adjustments = _adjustments(0.01e18, 0.02e18);
     vm.fee(10 gwei);
 
-    _setPFee(2 gwei - 1);
+    // The priority fee is not active at the minimum fee
+    _setPFee(2 gwei);
     _assertFill(1e18, adjustments, _FIRST, 100 ether);
     _assertFill(1e18, adjustments, type(uint256).max, 100 ether);
 
-    // The priority fee is active at the minimum fee, where its reduction is zero
-    _setPFee(2 gwei);
-    _assertFill(1e18, adjustments, _FIRST, 94.2 ether);
+    // 100 * 0.2 / 4 gwei = 5 gwei
+    _setPFee(2 gwei + 1);
+    _assertFill(1e18, adjustments, _FIRST, 94.2 ether - 5 gwei);
     // 100 * 0.2 * 0.25 = 5
     _setPFee(3 gwei);
     _assertFill(1e18, adjustments, _FIRST, 89.2 ether);
@@ -315,7 +317,7 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     // An exponent of zero disables the reduction, but the minimum fee stays a trigger
     _pFeeCurve.exp = 0;
     _assertFill(1e18, adjustments, _FIRST, 94.2 ether);
-    _setPFee(2 gwei - 1);
+    _setPFee(2 gwei);
     _assertFill(1e18, adjustments, _FIRST, 100 ether);
   }
 
@@ -494,9 +496,9 @@ contract DynamicSignalAmountGetterTest is BaseTest {
   ) public {
     length = bound(length, 0, 90);
     limit = bound(limit, 0, 1e18);
-    if (!isTimeActive) vm.warp(_START_TIME - 1);
+    if (!isTimeActive) vm.warp(_START_TIME);
     _pFeeCurve = PFeeCurve(1 gwei, 5 gwei, 1e18, 0.2e18);
-    _setPFee(isPFeeActive ? 2 gwei : 1 gwei - 1);
+    _setPFee(isPFeeActive ? 2 gwei : 1 gwei);
     _updateSignals(signals);
 
     uint256 activeSignals;
