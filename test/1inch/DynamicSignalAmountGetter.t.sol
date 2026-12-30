@@ -38,12 +38,12 @@ contract DynamicSignalAmountGetterTest is BaseTest {
   }
 
   DynamicSignalAmountGetter internal _getter;
-  uint256 internal _requiredSignals;
+  uint256 internal _triggerSignals;
   PFeeCurve internal _pFeeCurve;
 
   function setUp() public override {
     super.setUp();
-    _getter = new DynamicSignalAmountGetter(makeAddr('admin'), makeAddr('executor'));
+    _getter = new DynamicSignalAmountGetter(makeAddr('admin'), _taker);
     _amountGetter = _getter;
     vm.warp(_NOW);
   }
@@ -247,40 +247,41 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     assertEq(_fill(signed, _AMOUNT), 97 ether);
   }
 
-  function test_RequiredSignals_AllMustBeActive() public {
+  function test_TriggerSignals_OneIsSufficient() public {
     uint256[][] memory adjustments = _adjustments(0.01e18, 0.02e18);
 
-    // The first signal is required
-    _requiredSignals = 1;
+    // Only the first signal is a trigger
+    _triggerSignals = 1;
     _assertFill(_LIMIT, adjustments, 0, 100 ether);
     _assertFill(_LIMIT, adjustments, _SECOND, 100 ether);
     _assertFill(_LIMIT, adjustments, _FIRST, 94.2 ether);
     _assertFill(_LIMIT, adjustments, _FIRST | _SECOND, 92.2 ether);
 
-    // The two signals are required
-    _requiredSignals = 3;
+    // The two signals are triggers
+    _triggerSignals = 3;
     _assertFill(_LIMIT, adjustments, 0, 100 ether);
-    _assertFill(_LIMIT, adjustments, _FIRST, 100 ether);
-    _assertFill(_LIMIT, adjustments, _SECOND, 100 ether);
+    _assertFill(_LIMIT, adjustments, 1 << 6, 100 ether);
+    _assertFill(_LIMIT, adjustments, _FIRST, 94.2 ether);
+    _assertFill(_LIMIT, adjustments, _SECOND, 93.2 ether);
     _assertFill(_LIMIT, adjustments, _FIRST | _SECOND, 92.2 ether);
     _assertFill(0.06e18, adjustments, _FIRST | _SECOND, 94 ether);
   }
 
-  function test_RequiredSignals_ActiveWithoutAdjustment() public {
+  function test_TriggerSignals_ActiveWithoutAdjustment() public {
     // Each value that is not 0 makes the signal active, also without an entry
-    _requiredSignals = 1;
+    _triggerSignals = 1;
     for (uint256 value = 1; value < 8; value++) {
       _assertFill(_LIMIT, new uint256[][](0), value, 95.2 ether);
     }
     _assertFill(_LIMIT, _adjustments(0, 0.02e18), _FIRST, 95.2 ether);
 
-    _requiredSignals = 1 << 84;
+    _triggerSignals = 1 << 84;
     _assertFill(_LIMIT, new uint256[][](0), 1 << 252, 95.2 ether);
     _assertFill(_LIMIT, new uint256[][](0), ~uint256(7 << 252), 100 ether);
   }
 
-  function test_RequiredSignals_Time() public {
-    _requiredSignals = _getter.TIME_SIGNAL();
+  function test_TriggerSignals_Time() public {
+    _triggerSignals = _getter.TIME_SIGNAL();
     uint256[][] memory adjustments = _adjustments(0.01e18, 0.02e18);
 
     vm.warp(_START_TIME - 1);
@@ -294,8 +295,8 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     _assertFill(_LIMIT, adjustments, _FIRST, 94.2 ether);
   }
 
-  function test_RequiredSignals_PFee() public {
-    _requiredSignals = _getter.PFEE_SIGNAL();
+  function test_TriggerSignals_PFee() public {
+    _triggerSignals = _getter.PFEE_SIGNAL();
     _pFeeCurve = PFeeCurve(2 gwei, 6 gwei, 1e18, 0.2e18);
     uint256[][] memory adjustments = _adjustments(0.01e18, 0.02e18);
     vm.fee(10 gwei);
@@ -311,37 +312,45 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     _setPFee(3 gwei);
     _assertFill(1e18, adjustments, _FIRST, 89.2 ether);
 
-    // An exponent of zero disables the reduction, but the minimum fee stays required
+    // An exponent of zero disables the reduction, but the minimum fee stays a trigger
     _pFeeCurve.exp = 0;
     _assertFill(1e18, adjustments, _FIRST, 94.2 ether);
     _setPFee(2 gwei - 1);
     _assertFill(1e18, adjustments, _FIRST, 100 ether);
   }
 
-  function test_RequiredSignals_AllKinds() public {
-    _requiredSignals = 3 | _getter.TIME_SIGNAL() | _getter.PFEE_SIGNAL();
+  function test_TriggerSignals_AllKinds() public {
+    _triggerSignals = 3 | _getter.TIME_SIGNAL() | _getter.PFEE_SIGNAL();
     _pFeeCurve = PFeeCurve(2 gwei, 6 gwei, 1e18, 0.2e18);
     uint256[][] memory adjustments = _adjustments(0.01e18, 0.02e18);
 
+    // None is active, then only a signal, then only the priority fee
+    vm.warp(_START_TIME - 1);
+    _setPFee(1 gwei);
+    _assertFill(1e18, adjustments, 0, 100 ether);
+    _assertFill(1e18, adjustments, _FIRST, 99 ether);
+    _setPFee(3 gwei);
+    _assertFill(1e18, adjustments, 0, 95 ether);
+
+    // Only the time, then all
+    vm.warp(_NOW);
+    _setPFee(1 gwei);
+    _assertFill(1e18, adjustments, 0, 95.2 ether);
     _setPFee(3 gwei);
     _assertFill(1e18, adjustments, _FIRST | _SECOND, 87.2 ether);
-
-    // One of them is missing
-    _assertFill(1e18, adjustments, _FIRST, 100 ether);
-    _setPFee(1 gwei);
-    _assertFill(1e18, adjustments, _FIRST | _SECOND, 100 ether);
-    _setPFee(3 gwei);
-    vm.warp(_START_TIME - 1);
-    _assertFill(1e18, adjustments, _FIRST | _SECOND, 100 ether);
   }
 
-  function test_RequiredSignals_BitWithoutSignal_IsNeverActive() public {
+  function test_TriggerSignals_BitWithoutSignal_IsNeverActive() public {
     for (uint256 i = 87; i < 256; i += 13) {
-      _requiredSignals = 1 << i;
+      _triggerSignals = 1 << i;
       _assertFill(_LIMIT, _adjustments(0.01e18, 0.02e18), type(uint256).max, 100 ether);
     }
-    _requiredSignals = 1 << 255;
+    _triggerSignals = 1 << 255;
     _assertFill(_LIMIT, _adjustments(0.01e18, 0.02e18), type(uint256).max, 100 ether);
+
+    // Such a bit does not prevent the effect of the other bits
+    _triggerSignals = (1 << 255) | 1;
+    _assertFill(_LIMIT, _adjustments(0.01e18, 0.02e18), _FIRST, 94.2 ether);
   }
 
   function test_MaxReduction_BeforeExpiration() public {
@@ -437,14 +446,14 @@ contract DynamicSignalAmountGetterTest is BaseTest {
   }
 
   function test_Constructor_SetsExecutor() public {
-    assertEq(_getter.EXECUTOR(), makeAddr('executor'));
+    assertEq(_getter.EXECUTOR(), _taker);
 
     vm.expectRevert(ICommon.InvalidAddress.selector);
     new DynamicSignalAmountGetter(makeAddr('admin'), address(0));
   }
 
   function test_UpdateSignals_ReplacesAllValues() public {
-    vm.prank(makeAddr('executor'));
+    vm.prank(_taker);
     _getter.updateSignals(5);
     assertEq(_getter.signals(), 5);
 
@@ -463,9 +472,20 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     _getter.updateSignals(1);
   }
 
+  function testRevert_Fill_OnlyExecutor(address caller) public {
+    vm.assume(caller != _taker);
+    SignedOrder memory signed =
+      _createOrder(_extraData(_LIMIT, _adjustments(0.01e18, 0.02e18)), _AMOUNT);
+    assertEq(_fill(signed, 40 ether), 38.08 ether);
+
+    _taker = caller;
+    vm.expectRevert(DynamicSignalAmountGetter.OnlyExecutor.selector);
+    _fill(signed, 40 ether);
+  }
+
   function testFuzz_TotalReduction(
     uint256 signals,
-    uint256 requiredSignals,
+    uint256 triggerSignals,
     uint256 seed,
     uint256 length,
     uint256 limit,
@@ -485,10 +505,11 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     }
     if (isTimeActive) activeSignals += 2 ** 85;
     if (isPFeeActive) activeSignals += 2 ** 86;
-    // All the required signals are active in one half of the runs. In the other half, one more
-    // signal is required, which can be active or not
-    _requiredSignals = requiredSignals & activeSignals;
-    if (seed % 2 == 0) _requiredSignals |= 2 ** (requiredSignals % 88);
+    // No trigger signal is active in one half of the runs. In the other half, there is one more
+    // trigger signal, which can be active or not
+    _triggerSignals = triggerSignals & ~activeSignals;
+    if (seed % 2 == 0) _triggerSignals |= 2 ** (triggerSignals % 88);
+    if (seed % 8 == 1) _triggerSignals = 0;
 
     uint256[][] memory adjustments = new uint256[][](length);
     uint256 expectedTotal;
@@ -506,7 +527,7 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     if (isTimeActive) expectedTotal += 0.048e18;
     if (isPFeeActive) expectedTotal += 0.05e18;
     if (expectedTotal > limit) expectedTotal = limit;
-    if ((_requiredSignals & activeSignals) != _requiredSignals) expectedTotal = 0;
+    if (_triggerSignals != 0 && (_triggerSignals & activeSignals) == 0) expectedTotal = 0;
 
     assertEq(
       _quote(_getter, _extraData(limit, adjustments), _AMOUNT, _AMOUNT),
@@ -583,7 +604,7 @@ contract DynamicSignalAmountGetterTest is BaseTest {
       _pFeeCurve.maxFee,
       _pFeeCurve.exp,
       _pFeeCurve.ampFactor,
-      _requiredSignals,
+      _triggerSignals,
       adjustments,
       limit
     );
@@ -606,9 +627,21 @@ contract DynamicSignalAmountGetterTest is BaseTest {
     returns (SignedOrder memory signed)
   {
     _flags = [_HAS_EXTENSION_FLAG, _ALLOW_MULTIPLE_FILLS_FLAG];
-    signed.extension = _buildExtension(extraData, '');
+    signed.extension = _buildGetterExtension(extraData);
     signed.order = _buildOrder(signed.extension, _AMOUNT, makingAmount, _EXPIRATION);
     (, signed.r, signed.vs) = _signOrder(signed.order);
+  }
+
+  /// @dev Builds an extension that has only the making amount data and the taking amount data.
+  function _buildGetterExtension(bytes memory extraData) internal view returns (bytes memory) {
+    // Each field has a 32-bit end offset. The making amount data is the field 2, and the taking
+    // amount data is the field 3. The fields after them are empty
+    uint256 end = extraData.length + 40;
+    uint256 offsets = (end - 20) << 64;
+    for (uint256 i = 3; i < 8; i++) {
+      offsets |= end << (32 * i);
+    }
+    return abi.encodePacked(offsets, _getter, extraData, _getter);
   }
 
   /// @dev Fills `takingAmount` of the order and returns the making amount.

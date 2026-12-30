@@ -21,12 +21,12 @@ contract DynamicSignalAmountGetter is DecayCurveAmountGetter {
   uint256 public constant SIGNAL_BITS = 3;
   /// @notice Number of signals in the packed signals
   uint256 public constant MAX_SIGNALS = 85;
-  /// @notice Bit of `requiredSignals` for the time, which is active from the start time
+  /// @notice Bit of `triggerSignals` for the time, which is active from the start time
   uint256 public constant TIME_SIGNAL = 1 << MAX_SIGNALS;
-  /// @notice Bit of `requiredSignals` for the priority fee, which is active from the minimum fee
+  /// @notice Bit of `triggerSignals` for the priority fee, which is active from the minimum fee
   uint256 public constant PFEE_SIGNAL = 1 << (MAX_SIGNALS + 1);
 
-  /// @notice The only account that can update the signals
+  /// @notice The only account that can update the signals and fill the orders that use this getter
   address public immutable EXECUTOR;
 
   /**
@@ -60,13 +60,14 @@ contract DynamicSignalAmountGetter is DecayCurveAmountGetter {
    * together.
    * @dev `extraData` is `abi.encode(uint256 startTime, uint256 timeDecayExp,
    * uint256 timeDecayAmpFactor, uint256 minPFee, uint256 maxPFee, uint256 pFeeExp,
-   * uint256 pFeeAmpFactor, uint256 requiredSignals, uint256[][] adjustments,
+   * uint256 pFeeAmpFactor, uint256 triggerSignals, uint256[][] adjustments,
    * uint256 maxTotalReduction)`. The priority fees (`pFee`) are in wei. The exponents, the factors,
    * the adjustments and the maximum are WAD fractions (1e18 = 100%).
    * @dev `adjustments[i]` has no entry for the value 0. Its first entry is for the value 1.
-   * @dev `requiredSignals` is a bit mask. Bit `i` is for signal `i`, and `TIME_SIGNAL` and
-   * `PFEE_SIGNAL` are for the time and the priority fee. If one of the required signals is not
-   * active, no reduction applies.
+   * @dev `triggerSignals` is a bit mask. Bit `i` is for signal `i`, and `TIME_SIGNAL` and
+   * `PFEE_SIGNAL` are for the time and the priority fee. All the reductions apply when at least one
+   * of these signals is active, and no reduction applies when none is active. If the mask is 0, the
+   * reductions always apply.
    */
   function _getMakingAmount(
     IOrderMixin.Order calldata order,
@@ -74,16 +75,17 @@ contract DynamicSignalAmountGetter is DecayCurveAmountGetter {
     /* extension */
     bytes32,
     /* orderHash */
-    address,
-    /* taker */
+    address taker,
     uint256 requestedTakingAmount,
     uint256 remainingMakingAmount,
     bytes calldata extraData
   ) internal view override returns (uint256) {
+    require(taker == EXECUTOR, OnlyExecutor());
+
     uint256 makingAmount = AmountCalculatorLib.getMakingAmount(
       order.makingAmount, order.takingAmount, requestedTakingAmount
     );
-    if (_hasRequiredSignals(extraData)) {
+    if (_isTriggered(extraData)) {
       uint256 maxTotalReduction = extraData.decodeUint256(9);
       // Each reduction is a fraction of the making amount before all the reductions
       uint256 reductionAmount =
@@ -99,25 +101,26 @@ contract DynamicSignalAmountGetter is DecayCurveAmountGetter {
     return makingAmount;
   }
 
-  /// @dev Returns true if all the signals in `requiredSignals` are active.
-  function _hasRequiredSignals(bytes calldata extraData) internal view returns (bool) {
-    (uint256 startTime, uint256 minPFee, uint256 requiredSignals) =
+  /// @dev Returns true if at least one of the signals in `triggerSignals` is active, or if
+  /// `triggerSignals` is 0.
+  function _isTriggered(bytes calldata extraData) internal view returns (bool) {
+    (uint256 startTime, uint256 minPFee, uint256 triggerSignals) =
       (extraData.decodeUint256(0), extraData.decodeUint256(3), extraData.decodeUint256(7));
-    if (block.timestamp >= startTime) requiredSignals &= ~TIME_SIGNAL;
-    if (_getPFee() >= minPFee) requiredSignals &= ~PFEE_SIGNAL;
-    // The bits that stay above the signals are not active, or are for no signal
-    if ((requiredSignals >> MAX_SIGNALS) != 0) return false;
+    if (triggerSignals == 0) return true;
+    if ((triggerSignals & TIME_SIGNAL) != 0 && block.timestamp >= startTime) return true;
+    if ((triggerSignals & PFEE_SIGNAL) != 0 && _getPFee() >= minPFee) return true;
 
     // A signal is active when its value is not 0, with or without an entry in `adjustments`
     uint256 packedSignals = signals;
-    while (requiredSignals != 0) {
-      if ((requiredSignals & 1) != 0 && (packedSignals & ((1 << SIGNAL_BITS) - 1)) == 0) {
-        return false;
+    triggerSignals &= (1 << MAX_SIGNALS) - 1;
+    while (triggerSignals != 0) {
+      if ((triggerSignals & 1) != 0 && (packedSignals & ((1 << SIGNAL_BITS) - 1)) != 0) {
+        return true;
       }
-      requiredSignals >>= 1;
+      triggerSignals >>= 1;
       packedSignals >>= SIGNAL_BITS;
     }
-    return true;
+    return false;
   }
 
   /// @dev Returns the sum of the adjustments that the signal values select, capped at
